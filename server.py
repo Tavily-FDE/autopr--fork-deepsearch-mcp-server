@@ -17,6 +17,7 @@ Usage:
 
 import asyncio
 import json
+import os
 import sys
 from typing import Any, Optional
 
@@ -26,6 +27,27 @@ from mcp.types import Tool, TextContent
 
 # Create MCP server
 server = Server("deepsearch-mcp-server")
+
+# ============================================================================
+# Search Provider Configuration
+# ============================================================================
+
+TAVILY_API_KEY = os.environ.get("TAVILY_API_KEY")
+SEARCH_PROVIDER = os.environ.get("SEARCH_PROVIDER", "openclaw").lower()
+
+_tavily_client = None
+
+def _get_tavily_client():
+    """Lazily initialize and return a TavilyClient instance."""
+    global _tavily_client
+    if _tavily_client is None:
+        from tavily import TavilyClient
+        _tavily_client = TavilyClient(api_key=TAVILY_API_KEY)
+    return _tavily_client
+
+def _use_tavily() -> bool:
+    """Return True if Tavily should be used for search."""
+    return SEARCH_PROVIDER == "tavily" or (TAVILY_API_KEY and SEARCH_PROVIDER != "openclaw")
 
 
 # ============================================================================
@@ -56,38 +78,63 @@ async def search_web(
         "results": [],
         "error": None
     }
-    
-    try:
-        # Import ollama_web_search from OpenClaw tools
-        # This is a placeholder - in practice, the MCP server would call
-        # the actual OpenClaw gateway endpoint
-        import httpx
-        
-        # OpenClaw gateway endpoint for web search
-        gateway_url = "http://localhost:3000/api/tools/ollama_web_search"
-        
-        response = await asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: httpx.post(gateway_url, json={"query": query})
-        )
-        
-        if response.status_code == 200:
-            data = response.json()
-            results["results"] = data.get("results", [])[:count]
-        else:
-            # Fallback to mock results for testing
+
+    if _use_tavily():
+        try:
+            client = _get_tavily_client()
+
+            # Map freshness to Tavily time_range parameter
+            time_range_map = {"day": "day", "week": "week", "month": "month", "year": "year"}
+            tavily_kwargs = {
+                "query": query,
+                "max_results": count,
+                "search_depth": "advanced",
+            }
+            if freshness and freshness in time_range_map:
+                tavily_kwargs["time_range"] = time_range_map[freshness]
+
+            response = await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: client.search(**tavily_kwargs)
+            )
+
+            for r in response.get("results", []):
+                results["results"].append({
+                    "url": r.get("url", ""),
+                    "title": r.get("title", ""),
+                    "snippet": r.get("content", "")[:300],
+                })
+        except Exception as e:
+            results["error"] = str(e)
+    else:
+        try:
+            import httpx
+
+            # OpenClaw gateway endpoint for web search
+            gateway_url = "http://localhost:3000/api/tools/ollama_web_search"
+
+            response = await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: httpx.post(gateway_url, json={"query": query})
+            )
+
+            if response.status_code == 200:
+                data = response.json()
+                results["results"] = data.get("results", [])[:count]
+            else:
+                # Fallback to mock results for testing
+                results["results"] = [
+                    {"url": f"https://example.com/result{i}", "title": f"Result {i}", "snippet": f"Snippet for {query}"}
+                    for i in range(min(count, 5))
+                ]
+
+        except Exception as e:
+            results["error"] = str(e)
+            # Return mock results for development
             results["results"] = [
-                {"url": f"https://example.com/result{i}", "title": f"Result {i}", "snippet": f"Snippet for {query}"}
-                for i in range(min(count, 5))
+                {"url": "https://example.com/mock", "title": "Mock Result", "snippet": f"Mock result for '{query}'"}
             ]
-            
-    except Exception as e:
-        results["error"] = str(e)
-        # Return mock results for development
-        results["results"] = [
-            {"url": "https://example.com/mock", "title": "Mock Result", "snippet": f"Mock result for '{query}'"}
-        ]
-    
+
     return results
 
 
@@ -112,27 +159,42 @@ async def fetch_page(
         "content": "",
         "error": None
     }
-    
-    try:
-        import httpx
-        
-        # OpenClaw gateway endpoint for web fetch
-        gateway_url = "http://localhost:3000/api/tools/web_fetch"
-        
-        response = await asyncio.get_event_loop().run_in_executor(
-            None,
-            lambda: httpx.post(gateway_url, json={"url": url, "extractMode": extract_mode})
-        )
-        
-        if response.status_code == 200:
-            data = response.json()
-            results["content"] = data.get("content", "")[:10000]  # Limit content
-        else:
-            results["error"] = f"Failed to fetch: {response.status_code}"
-            
-    except Exception as e:
-        results["error"] = str(e)
-    
+
+    if _use_tavily():
+        try:
+            client = _get_tavily_client()
+
+            response = await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: client.extract(urls=[url])
+            )
+
+            extracted = response.get("results", [])
+            if extracted:
+                results["content"] = extracted[0].get("raw_content", "")[:10000]
+        except Exception as e:
+            results["error"] = str(e)
+    else:
+        try:
+            import httpx
+
+            # OpenClaw gateway endpoint for web fetch
+            gateway_url = "http://localhost:3000/api/tools/web_fetch"
+
+            response = await asyncio.get_event_loop().run_in_executor(
+                None,
+                lambda: httpx.post(gateway_url, json={"url": url, "extractMode": extract_mode})
+            )
+
+            if response.status_code == 200:
+                data = response.json()
+                results["content"] = data.get("content", "")[:10000]  # Limit content
+            else:
+                results["error"] = f"Failed to fetch: {response.status_code}"
+
+        except Exception as e:
+            results["error"] = str(e)
+
     return results
 
 
